@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/tigrisdata/objgit/internal/tempbuf"
 )
 
 // newTempFS returns an S3FS with only the fields the temp-file code touches.
@@ -16,7 +18,7 @@ func newTempFS() *S3FS {
 	return &S3FS{
 		bucket:    "test",
 		separator: DefaultSeparator,
-		temps:     make(map[string]*tempBuffer),
+		temps:     make(map[string]*tempbuf.Buffer),
 	}
 }
 

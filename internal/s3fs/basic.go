@@ -16,6 +16,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
 	"github.com/go-git/go-billy/v6"
+	"github.com/tigrisdata/objgit/internal/listingcache"
+	"github.com/tigrisdata/objgit/internal/packcache"
 )
 
 const (
@@ -79,8 +81,8 @@ func (fs3 *S3FS) OpenFile(filename string, flag int, perm os.FileMode) (billy.Fi
 		// local temp file and serve from disk, instead of one S3 round-trip per
 		// access (which makes clones of real repos never finish). See
 		// docs/plans/pack-temp-file-cache.md.
-		if fs3.packCache != nil && isPackCacheable(key) {
-			return fs3.packCache.open(context.TODO(), fs3.client, fs3.bucket, key, filename)
+		if fs3.packCache != nil && packcache.IsCacheable(key) {
+			return fs3.packCache.Open(context.TODO(), fs3.packFetch, key, filename)
 		}
 
 		// If the parent folder's listing is cached, resolve the open without a
@@ -91,10 +93,10 @@ func (fs3 *S3FS) OpenFile(filename string, flag int, perm os.FileMode) (billy.Fi
 			switch {
 			case !found:
 				return nil, &os.PathError{Op: "open", Path: filename, Err: fs.ErrNotExist}
-			case info.Kind == kindDir:
+			case info.IsDir:
 				return newS3DirFile(key, fs3.bucket, fs3.client), nil
 			default:
-				if ho, err := fs3.cache.headInfo(context.TODO(), key, fs3.unixMeta != nil); err == nil {
+				if ho, err := fs3.headInfo(context.TODO(), key, fs3.unixMeta != nil); err == nil {
 					return newS3ReadFile(fs3.client, fs3.bucket, key, filename, ho)
 				} else if isNotFound(err) {
 					return nil, &os.PathError{Op: "open", Path: filename, Err: fs.ErrNotExist}
@@ -155,21 +157,21 @@ func (fs3 *S3FS) OpenFile(filename string, flag int, perm os.FileMode) (billy.Fi
 // to a live S3 round-trip, so cache problems never fail an operation. When
 // known, found reports whether base exists under the parent and info describes
 // it (kind/size/mtime).
-func (fs3 *S3FS) resolve(ctx context.Context, key string) (info childEntry, found, known bool) {
+func (fs3 *S3FS) resolve(ctx context.Context, key string) (info listingcache.Child, found, known bool) {
 	if fs3.cache == nil {
-		return childEntry{}, false, false
+		return listingcache.Child{}, false, false
 	}
 	prefix, base := splitKey(key)
-	entries, err := fs3.cache.list(ctx, prefix)
+	entries, err := fs3.cache.List(ctx, prefix)
 	if err != nil {
-		return childEntry{}, false, false
+		return listingcache.Child{}, false, false
 	}
 	for _, e := range entries {
 		if e.Name == base {
 			return e, true, true
 		}
 	}
-	return childEntry{}, false, true
+	return listingcache.Child{}, false, true
 }
 
 // Stat returns a FileInfo describing the named file.
@@ -182,7 +184,7 @@ func (fs3 *S3FS) Stat(filename string) (os.FileInfo, error) {
 	// A still-open TempFile lives only in memory; report its current size so
 	// callers that Stat the temp path before Rename see a consistent view.
 	if buf, ok := fs3.lookupTemp(filename); ok {
-		return newFileInfo(path.Base(filename), buf.size(), time.Now()), nil
+		return newFileInfo(path.Base(filename), buf.Size(), time.Now()), nil
 	}
 
 	ctx := context.TODO()
@@ -194,10 +196,10 @@ func (fs3 *S3FS) Stat(filename string) (os.FileInfo, error) {
 		if !found {
 			return nil, &os.PathError{Op: "stat", Path: filename, Err: fs.ErrNotExist}
 		}
-		if info.Kind == kindDir {
+		if info.IsDir {
 			return newDirInfo(path.Base(key)), nil
 		}
-		if ho, err := fs3.cache.headInfo(ctx, key, fs3.unixMeta != nil); err == nil {
+		if ho, err := fs3.headInfo(ctx, key, fs3.unixMeta != nil); err == nil {
 			return newFileInfoFromHead(path.Base(key), ho, fs3.unixMeta), nil
 		} else if isNotFound(err) {
 			return nil, &os.PathError{Op: "stat", Path: filename, Err: fs.ErrNotExist}
@@ -257,7 +259,7 @@ func (fs3 *S3FS) Rename(oldpath, newpath string) error {
 	dst := fs3.key(newpath)
 
 	if buf, ok := fs3.detachTemp(oldpath); ok {
-		data := buf.snapshot()
+		data := buf.Snapshot()
 		start := time.Now()
 		_, err := fs3.client.PutObject(ctx, &s3.PutObjectInput{
 			Bucket: &fs3.bucket,
@@ -270,7 +272,7 @@ func (fs3 *S3FS) Rename(oldpath, newpath string) error {
 		}
 		if fs3.cache != nil {
 			prefix, _ := splitKey(dst)
-			fs3.cache.invalidate(prefix)
+			fs3.cache.Invalidate(prefix)
 		}
 		return nil
 	}
@@ -294,8 +296,8 @@ func (fs3 *S3FS) Rename(oldpath, newpath string) error {
 	if fs3.cache != nil {
 		srcPrefix, _ := splitKey(src)
 		dstPrefix, _ := splitKey(dst)
-		fs3.cache.invalidate(srcPrefix)
-		fs3.cache.invalidate(dstPrefix)
+		fs3.cache.Invalidate(srcPrefix)
+		fs3.cache.Invalidate(dstPrefix)
 	}
 
 	return nil
@@ -325,7 +327,7 @@ func (fs3 *S3FS) Remove(filename string) error {
 	}
 	if fs3.cache != nil {
 		prefix, _ := splitKey(key)
-		fs3.cache.invalidate(prefix)
+		fs3.cache.Invalidate(prefix)
 	}
 	return nil
 }

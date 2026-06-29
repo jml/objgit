@@ -527,7 +527,7 @@ func (f *s3WriteFile) Close() error {
 	// listing so the next read re-lists and sees it.
 	if f.cache != nil {
 		prefix, _ := splitKey(f.key)
-		f.cache.invalidate(prefix)
+		f.cache.Invalidate(prefix)
 	}
 
 	return nil
@@ -684,7 +684,7 @@ func (f *s3MultipartUploadFile) Close() error {
 
 	if f.cache != nil {
 		prefix, _ := splitKey(f.key)
-		f.cache.invalidate(prefix)
+		f.cache.Invalidate(prefix)
 	}
 
 	return nil
