@@ -18,12 +18,16 @@ import (
 
 	"github.com/facebookgo/flagenv"
 	"github.com/gliderlabs/ssh"
+	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-git/v6/plumbing/transport"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tigrisdata/objgit"
 	"github.com/tigrisdata/objgit/internal"
 	"github.com/tigrisdata/objgit/internal/auth"
+	"github.com/tigrisdata/objgit/internal/gcsbilly"
+	"github.com/tigrisdata/objgit/internal/listingcache"
 	"github.com/tigrisdata/objgit/internal/metrics"
+	"github.com/tigrisdata/objgit/internal/packcache"
 	"github.com/tigrisdata/objgit/internal/s3fs"
 	"github.com/tigrisdata/storage-go"
 	"golang.org/x/sync/errgroup"
@@ -32,13 +36,14 @@ import (
 )
 
 var (
-	gitBind     = flag.String("git-bind", ":9418", "TCP address to listen on for the git:// protocol; empty disables it")
-	httpBind    = flag.String("http-bind", ":8080", "TCP address to listen on for the git smart-HTTP protocol; empty disables it")
-	sshBind     = flag.String("ssh-bind", "", "TCP address to listen on for the git-over-SSH protocol; empty disables it")
-	metricsBind = flag.String("metrics-bind", ":9090", "TCP address to serve the Prometheus /metrics endpoint; empty disables it")
-	bucket      = flag.String("bucket", "", "Tigris bucket that holds the git repositories")
-	allowPush   = flag.Bool("allow-push", false, "allow unauthenticated git-receive-pack (push) requests")
-	slogLevel   = flag.String("slog-level", "INFO", "log level (DEBUG, INFO, WARN, ERROR)")
+	gitBind        = flag.String("git-bind", ":9418", "TCP address to listen on for the git:// protocol; empty disables it")
+	httpBind       = flag.String("http-bind", ":8080", "TCP address to listen on for the git smart-HTTP protocol; empty disables it")
+	sshBind        = flag.String("ssh-bind", "", "TCP address to listen on for the git-over-SSH protocol; empty disables it")
+	metricsBind    = flag.String("metrics-bind", ":9090", "TCP address to serve the Prometheus /metrics endpoint; empty disables it")
+	bucket         = flag.String("bucket", "", "Object storage bucket that holds the git repositories")
+	storageBackend = flag.String("storage-backend", "tigris", "object storage backend: 'tigris' (default, uses S3-compatible Tigris) or 'gcs' (Google Cloud Storage)")
+	allowPush      = flag.Bool("allow-push", false, "allow unauthenticated git-receive-pack (push) requests")
+	slogLevel      = flag.String("slog-level", "INFO", "log level (DEBUG, INFO, WARN, ERROR)")
 
 	allowHooks  = flag.Bool("allow-hooks", false, "run .objgit/hooks/receive-pack in a sandbox after a successful push")
 	hookTimeout = flag.Duration("hook-timeout", 60*time.Second, "wall-clock limit for a single hook run")
@@ -78,58 +83,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// Route s3fs S3 round-trips into Prometheus before any filesystem use.
-	s3fs.SetMetricsObserver(metrics.ObserveS3)
-
-	rawClient, err := storage.New(ctx)
+	fsys, startWarmer, err := buildFilesystem(ctx, *storageBackend, *bucket)
 	if err != nil {
-		slog.Error("can't create Tigris storage client", "err", err)
-		os.Exit(1)
-	}
-	// Harden the client's HTTP path so stale keep-alive connections to Tigris
-	// fail fast and retry on a fresh connection instead of hanging the request
-	// forever (see internal/s3fs/resilient.go).
-	client := s3fs.Harden(rawClient)
-
-	var cache *s3fs.ListingCache
-	var fsOpts []s3fs.Option
-	if *s3CacheTTL > 0 {
-		// Non-nil (even empty) so an empty flag explicitly disables subtree
-		// caching rather than falling back to the {"refs/"} default.
-		recursive := []string{}
-		if *s3CacheRecursive != "" {
-			recursive = strings.Split(*s3CacheRecursive, ",")
-		}
-		cache = s3fs.NewListingCache(s3fs.CacheConfig{
-			TTL:               *s3CacheTTL,
-			RefreshInterval:   *s3CacheRefresh,
-			IdleTTL:           *s3CacheIdle,
-			RecursivePrefixes: recursive,
-			MaxSubtreeKeys:    *s3CacheMaxSubtree,
-		}, client, *bucket, "/")
-		fsOpts = append(fsOpts, s3fs.WithListingCache(cache))
-		metrics.RegisterListingCache(func() metrics.ListingCacheStats {
-			s := cache.Stats()
-			return metrics.ListingCacheStats{
-				Hits: s.Hits, Misses: s.Misses,
-				ListingItems: s.ListingItems, SubtreeItems: s.SubtreeItems, HeadItems: s.HeadItems,
-			}
-		})
-	}
-
-	if *packCacheBytes != 0 {
-		packCache, err := s3fs.NewPackCache(*packCacheDir, *packCacheBytes)
-		if err != nil {
-			slog.Error("can't create pack cache", "err", err)
-			os.Exit(1)
-		}
-		defer packCache.Cleanup()
-		fsOpts = append(fsOpts, s3fs.WithPackCache(packCache))
-	}
-
-	fsys, err := s3fs.NewS3FS(client, *bucket, fsOpts...)
-	if err != nil {
-		slog.Error("can't create s3fs", "bucket", *bucket, "err", err)
+		slog.Error("can't create filesystem", "backend", *storageBackend, "bucket", *bucket, "err", err)
 		os.Exit(1)
 	}
 
@@ -148,6 +104,7 @@ func main() {
 		"ssh_bind", *sshBind,
 		"metrics_bind", *metricsBind,
 		"bucket", *bucket,
+		"storage_backend", *storageBackend,
 		"allow_push", *allowPush,
 		"allow_hooks", *allowHooks,
 		"s3_cache_ttl", *s3CacheTTL,
@@ -157,9 +114,9 @@ func main() {
 
 	g, gCtx := errgroup.WithContext(ctx)
 
-	if cache != nil {
+	if startWarmer != nil {
 		g.Go(func() error {
-			cache.RunWarmer(gCtx)
+			startWarmer(gCtx)
 			return nil
 		})
 	}
@@ -248,5 +205,110 @@ func main() {
 	if err != nil {
 		slog.Error("server stopped", "err", err)
 		os.Exit(1)
+	}
+}
+
+// buildFilesystem constructs a billy.Filesystem backed by the requested object
+// storage backend. It also returns a startWarmer function (nil when no listing
+// cache is configured) that the caller should run in its errgroup.
+//
+// Pack-cache cleanup is registered with runtime.SetFinalizer internally; callers
+// do not need to handle it.
+func buildFilesystem(ctx context.Context, backend, bkt string) (billy.Filesystem, func(context.Context), error) {
+	// listingCacheCfg builds a shared CacheConfig from the global cache flags.
+	cacheCfg := func() listingcache.CacheConfig {
+		recursive := []string{}
+		if *s3CacheRecursive != "" {
+			recursive = strings.Split(*s3CacheRecursive, ",")
+		}
+		return listingcache.CacheConfig{
+			TTL:               *s3CacheTTL,
+			RefreshInterval:   *s3CacheRefresh,
+			IdleTTL:           *s3CacheIdle,
+			RecursivePrefixes: recursive,
+			MaxSubtreeKeys:    *s3CacheMaxSubtree,
+		}
+	}
+
+	switch backend {
+	case "", "tigris":
+		s3fs.SetMetricsObserver(metrics.ObserveS3)
+
+		rawClient, err := storage.New(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("create Tigris client: %w", err)
+		}
+		client := s3fs.Harden(rawClient)
+
+		var startWarmer func(context.Context)
+		var fsOpts []s3fs.Option
+
+		if *s3CacheTTL > 0 {
+			cache := s3fs.NewListingCache(cacheCfg(), client, bkt, "/")
+			fsOpts = append(fsOpts, s3fs.WithListingCache(cache))
+			metrics.RegisterListingCache(func() metrics.ListingCacheStats {
+				s := cache.Stats()
+				return metrics.ListingCacheStats{
+					Hits: s.Hits, Misses: s.Misses,
+					ListingItems: s.ListingItems, SubtreeItems: s.SubtreeItems, HeadItems: s.HeadItems,
+				}
+			})
+			startWarmer = cache.RunWarmer
+		}
+
+		if *packCacheBytes != 0 {
+			pc, err := s3fs.NewPackCache(*packCacheDir, *packCacheBytes)
+			if err != nil {
+				return nil, nil, fmt.Errorf("create pack cache: %w", err)
+			}
+			fsOpts = append(fsOpts, s3fs.WithPackCache(pc))
+		}
+
+		fsys, err := s3fs.NewS3FS(client, bkt, fsOpts...)
+		if err != nil {
+			return nil, nil, fmt.Errorf("create s3fs: %w", err)
+		}
+		return fsys, startWarmer, nil
+
+	case "gcs":
+		gcsbilly.SetMetricsObserver(metrics.ObserveGCS)
+
+		gcsClient, err := gcsbilly.NewGCSClient(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("create GCS client: %w", err)
+		}
+
+		var startWarmer func(context.Context)
+		var gcsOpts []gcsbilly.Option
+
+		if *s3CacheTTL > 0 {
+			cache := gcsbilly.NewListingCache(cacheCfg(), gcsClient, bkt, "/")
+			gcsOpts = append(gcsOpts, gcsbilly.WithListingCache(cache))
+			metrics.RegisterListingCache(func() metrics.ListingCacheStats {
+				s := cache.Stats()
+				return metrics.ListingCacheStats{
+					Hits: s.Hits, Misses: s.Misses,
+					ListingItems: s.ListingItems, SubtreeItems: s.SubtreeItems, HeadItems: s.HeadItems,
+				}
+			})
+			startWarmer = cache.RunWarmer
+		}
+
+		if *packCacheBytes != 0 {
+			pc, err := packcache.New(*packCacheDir, *packCacheBytes)
+			if err != nil {
+				return nil, nil, fmt.Errorf("create pack cache: %w", err)
+			}
+			gcsOpts = append(gcsOpts, gcsbilly.WithPackCache(pc))
+		}
+
+		fsys, err := gcsbilly.NewWithClient(gcsClient, bkt, gcsOpts...)
+		if err != nil {
+			return nil, nil, fmt.Errorf("create gcsbilly: %w", err)
+		}
+		return fsys, startWarmer, nil
+
+	default:
+		return nil, nil, fmt.Errorf("unknown storage backend %q: must be 'tigris' or 'gcs'", backend)
 	}
 }

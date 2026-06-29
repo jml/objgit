@@ -35,6 +35,21 @@ var (
 		Buckets:   prometheus.DefBuckets,
 	}, []string{"operation"})
 
+	gcsRequests = promauto.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Subsystem: "gcs",
+		Name:      "requests_total",
+		Help:      "Total GCS API calls by operation and outcome.",
+	}, []string{"operation", "status"})
+
+	gcsDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: namespace,
+		Subsystem: "gcs",
+		Name:      "request_duration_seconds",
+		Help:      "Latency of GCS API calls by operation.",
+		Buckets:   prometheus.DefBuckets,
+	}, []string{"operation"})
+
 	gitRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Subsystem: "git",
@@ -103,6 +118,17 @@ func ObserveS3(operation string, dur time.Duration, err error) {
 	}
 	s3Requests.WithLabelValues(operation, status).Inc()
 	s3Duration.WithLabelValues(operation).Observe(dur.Seconds())
+}
+
+// ObserveGCS records one GCS API call. Its signature matches the observer
+// internal/gcsbilly expects, so main wires it via gcsbilly.SetMetricsObserver.
+func ObserveGCS(operation string, dur time.Duration, err error) {
+	status := "ok"
+	if err != nil {
+		status = "error"
+	}
+	gcsRequests.WithLabelValues(operation, status).Inc()
+	gcsDuration.WithLabelValues(operation).Observe(dur.Seconds())
 }
 
 // TrackInFlight increments the in-flight gauge for protocol and returns a
