@@ -13,14 +13,15 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/tigrisdata/objgit/internal/listingcache"
 )
 
 // listChildren lists the immediate children of prefix (a full-canonical key
 // prefix: "" for the bucket root, otherwise ending in separator), paginating to
 // completion. Sub-prefixes come back as kindDir, objects as kindFile carrying
 // size/mtime — dirs first then files, preserving S3's lexicographic order. It
-// is a free function so the listing cache's getter, which holds only the raw
-// client, can reuse it.
+// is a free function so callers that don't use the listing cache can issue a
+// direct S3 listing.
 func listChildren(ctx context.Context, client s3Client, bucket, separator, prefix string) ([]childEntry, error) {
 	var ct *string
 	var dirs, files []childEntry
@@ -42,7 +43,7 @@ func listChildren(ctx context.Context, client s3Client, bucket, separator, prefi
 			if name == "" {
 				continue
 			}
-			dirs = append(dirs, childEntry{Name: name, Kind: kindDir})
+			dirs = append(dirs, listingcache.Entry{Name: name, Kind: listingcache.EntryDir})
 		}
 
 		for _, f := range res.Contents {
@@ -55,9 +56,9 @@ func listChildren(ctx context.Context, client s3Client, bucket, separator, prefi
 			if name == "" {
 				continue
 			}
-			files = append(files, childEntry{
+			files = append(files, listingcache.Entry{
 				Name:  pathpkg.Base(name),
-				Kind:  kindFile,
+				Kind:  listingcache.EntryFile,
 				Size:  aws.ToInt64(f.Size),
 				Mtime: aws.ToTime(f.LastModified).UnixNano(),
 			})
@@ -70,44 +71,6 @@ func listChildren(ctx context.Context, client s3Client, bucket, separator, prefi
 	}
 
 	return append(dirs, files...), nil
-}
-
-// listSubtree lists every object under root with a single delimiter-less
-// (recursive) paginated ListObjectsV2, returning each object's full key plus
-// size/mtime. It stops once more than maxKeys objects have accumulated and
-// reports truncated=true; the caller then abandons the subtree and falls back to
-// delimited per-folder listing, so an unbounded namespace can't blow up memory.
-func listSubtree(ctx context.Context, client s3Client, bucket, root string, maxKeys int) (objs []subtreeObject, truncated bool, err error) {
-	var ct *string
-	for {
-		start := time.Now()
-		res, lerr := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket:            &bucket,
-			Prefix:            &root,
-			ContinuationToken: ct,
-			// No Delimiter: a recursive listing of the whole subtree.
-		})
-		observeS3("ListObjectsV2", start, lerr)
-		if lerr != nil {
-			return nil, false, lerr
-		}
-
-		for _, o := range res.Contents {
-			objs = append(objs, subtreeObject{
-				Key:   aws.ToString(o.Key),
-				Size:  aws.ToInt64(o.Size),
-				Mtime: aws.ToTime(o.LastModified).UnixNano(),
-			})
-		}
-
-		if maxKeys > 0 && len(objs) > maxKeys {
-			return objs, true, nil
-		}
-		if !aws.ToBool(res.IsTruncated) {
-			return objs, false, nil
-		}
-		ct = res.NextContinuationToken
-	}
 }
 
 // ReadDir reads the directory named by dirname and returns a list of
@@ -146,9 +109,7 @@ func (fs3 *S3FS) ReadDir(dir string) ([]fs.DirEntry, error) {
 }
 
 // MkdirAll creates a directory named path, along with any necessary
-// parents, and returns nil, or else returns an error. The permission bits
-// perm are used for all directories that MkdirAll creates. If path is/
-// already a directory, MkdirAll does nothing and returns nil.
+// parents, and returns nil, or else returns an error.
 func (fs3 *S3FS) MkdirAll(filename string, perm os.FileMode) error {
 	start := time.Now()
 	_, err := fs3.client.PutObject(context.TODO(), &s3.PutObjectInput{

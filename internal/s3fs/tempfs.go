@@ -12,63 +12,17 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/go-git/go-billy/v6"
+	"github.com/tigrisdata/objgit/internal/tempbuf"
 )
-
-// tempBuffer is a growable byte buffer that one writer and one reader can
-// access concurrently. It is the backing store for a single TempFile entry in
-// the S3FS temp registry.
-type tempBuffer struct {
-	mu   sync.Mutex
-	data []byte
-}
-
-func (b *tempBuffer) write(p []byte) (int, error) {
-	b.mu.Lock()
-	b.data = append(b.data, p...)
-	b.mu.Unlock()
-	return len(p), nil
-}
-
-// readAt copies bytes starting at off. It returns (0, io.EOF) when off is at
-// or past the current end so callers (most notably go-git's syncedReader) can
-// distinguish "no data right now" from a hard error and retry.
-func (b *tempBuffer) readAt(p []byte, off int64) (int, error) {
-	if off < 0 {
-		return 0, fmt.Errorf("s3fs: negative offset")
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if off >= int64(len(b.data)) {
-		return 0, io.EOF
-	}
-	return copy(p, b.data[off:]), nil
-}
-
-func (b *tempBuffer) size() int64 {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return int64(len(b.data))
-}
-
-// snapshot returns a copy of the current bytes. Used by Rename to upload the
-// final pack to S3 without holding the mutex during the network call.
-func (b *tempBuffer) snapshot() []byte {
-	b.mu.Lock()
-	out := make([]byte, len(b.data))
-	copy(out, b.data)
-	b.mu.Unlock()
-	return out
-}
 
 // tempWriteFile is the billy.File returned by TempFile. Close marks the handle
 // closed but does not upload; the final Rename uploads to S3 and Remove
 // discards.
 type tempWriteFile struct {
-	buf    *tempBuffer
+	buf    *tempbuf.Buffer
 	name   string
 	closed bool
 }
@@ -79,7 +33,7 @@ func (f *tempWriteFile) Write(p []byte) (int, error) {
 	if f.closed {
 		return 0, ErrFileClosed
 	}
-	return f.buf.write(p)
+	return f.buf.Write(p)
 }
 
 func (f *tempWriteFile) WriteAt(p []byte, off int64) (int, error) {
@@ -106,14 +60,14 @@ func (f *tempWriteFile) Close() error {
 }
 
 func (f *tempWriteFile) Stat() (fs.FileInfo, error) {
-	return newFileInfo(f.name, f.buf.size(), time.Now()), nil
+	return newFileInfo(f.name, f.buf.Size(), time.Now()), nil
 }
 
 // tempReadFile is what Open returns for a path that is still in the temp
 // registry. It carries its own cursor; Read returns (0, io.EOF) at the current
 // end of the buffer so go-git's syncedReader can sleep and retry.
 type tempReadFile struct {
-	buf    *tempBuffer
+	buf    *tempbuf.Buffer
 	name   string
 	pos    int64
 	closed bool
@@ -125,7 +79,7 @@ func (f *tempReadFile) Read(p []byte) (int, error) {
 	if f.closed {
 		return 0, ErrFileClosed
 	}
-	n, err := f.buf.readAt(p, f.pos)
+	n, err := f.buf.ReadAt(p, f.pos)
 	f.pos += int64(n)
 	return n, err
 }
@@ -134,7 +88,7 @@ func (f *tempReadFile) ReadAt(p []byte, off int64) (int, error) {
 	if f.closed {
 		return 0, ErrFileClosed
 	}
-	return f.buf.readAt(p, off)
+	return f.buf.ReadAt(p, off)
 }
 
 func (f *tempReadFile) Seek(offset int64, whence int) (int64, error) {
@@ -147,7 +101,7 @@ func (f *tempReadFile) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		f.pos += offset
 	case io.SeekEnd:
-		f.pos = f.buf.size() + offset
+		f.pos = f.buf.Size() + offset
 	default:
 		return 0, fmt.Errorf("s3fs: invalid whence %d", whence)
 	}
@@ -169,13 +123,13 @@ func (f *tempReadFile) Close() error {
 }
 
 func (f *tempReadFile) Stat() (fs.FileInfo, error) {
-	return newFileInfo(f.name, f.buf.size(), time.Now()), nil
+	return newFileInfo(f.name, f.buf.Size(), time.Now()), nil
 }
 
-// lookupTemp returns the tempBuffer for a path if it is currently registered,
-// keyed by the canonical S3 key so the lookup matches the key used when
-// inserting.
-func (fs3 *S3FS) lookupTemp(name string) (*tempBuffer, bool) {
+// lookupTemp returns the tempbuf.Buffer for a path if it is currently
+// registered, keyed by the canonical S3 key so the lookup matches the key
+// used when inserting.
+func (fs3 *S3FS) lookupTemp(name string) (*tempbuf.Buffer, bool) {
 	fs3.tempMu.Lock()
 	defer fs3.tempMu.Unlock()
 	buf, ok := fs3.temps[fs3.key(name)]
@@ -183,10 +137,10 @@ func (fs3 *S3FS) lookupTemp(name string) (*tempBuffer, bool) {
 }
 
 // registerTemp installs buf at the canonical key for name. Used by TempFile.
-func (fs3 *S3FS) registerTemp(name string, buf *tempBuffer) {
+func (fs3 *S3FS) registerTemp(name string, buf *tempbuf.Buffer) {
 	fs3.tempMu.Lock()
 	if fs3.temps == nil {
-		fs3.temps = make(map[string]*tempBuffer)
+		fs3.temps = make(map[string]*tempbuf.Buffer)
 	}
 	fs3.temps[fs3.key(name)] = buf
 	fs3.tempMu.Unlock()
@@ -195,7 +149,7 @@ func (fs3 *S3FS) registerTemp(name string, buf *tempBuffer) {
 // detachTemp removes a path from the registry and returns its buffer, if any.
 // Used by Rename (after which the bytes are uploaded to S3) and Remove (which
 // discards them).
-func (fs3 *S3FS) detachTemp(name string) (*tempBuffer, bool) {
+func (fs3 *S3FS) detachTemp(name string) (*tempbuf.Buffer, bool) {
 	fs3.tempMu.Lock()
 	defer fs3.tempMu.Unlock()
 	k := fs3.key(name)
@@ -211,3 +165,4 @@ var (
 	_ billy.File = (*tempWriteFile)(nil)
 	_ billy.File = (*tempReadFile)(nil)
 )
+

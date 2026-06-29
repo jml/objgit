@@ -182,7 +182,7 @@ func (fs3 *S3FS) Stat(filename string) (os.FileInfo, error) {
 	// A still-open TempFile lives only in memory; report its current size so
 	// callers that Stat the temp path before Rename see a consistent view.
 	if buf, ok := fs3.lookupTemp(filename); ok {
-		return newFileInfo(path.Base(filename), buf.size(), time.Now()), nil
+		return newFileInfo(path.Base(filename), buf.Size(), time.Now()), nil
 	}
 
 	ctx := context.TODO()
@@ -257,7 +257,7 @@ func (fs3 *S3FS) Rename(oldpath, newpath string) error {
 	dst := fs3.key(newpath)
 
 	if buf, ok := fs3.detachTemp(oldpath); ok {
-		data := buf.snapshot()
+		data := buf.Snapshot()
 		start := time.Now()
 		_, err := fs3.client.PutObject(ctx, &s3.PutObjectInput{
 			Bucket: &fs3.bucket,
