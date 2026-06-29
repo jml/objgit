@@ -7,30 +7,36 @@ import (
 	"context"
 	"io/fs"
 	"os"
-	pathpkg "path"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/tigrisdata/objgit/internal/listingcache"
 )
 
-// listChildren lists the immediate children of prefix (a full-canonical key
-// prefix: "" for the bucket root, otherwise ending in separator), paginating to
-// completion. Sub-prefixes come back as kindDir, objects as kindFile carrying
-// size/mtime — dirs first then files, preserving S3's lexicographic order. It
-// is a free function so the listing cache's getter, which holds only the raw
-// client, can reuse it.
-func listChildren(ctx context.Context, client s3Client, bucket, separator, prefix string) ([]childEntry, error) {
+// s3ListRaw lists the objects under prefix via ListObjectsV2, returning each as
+// a listingcache.Entry carrying its full canonical key (common-prefix
+// directories included, with Key ending in the separator). When delimiter is
+// non-empty the listing is delimited (immediate children); when empty it is a
+// recursive subtree scan. limit > 0 stops the scan once more than limit entries
+// accumulate, so the caller can treat the result as truncated; limit <= 0 lists
+// to completion. It is the leaf operation the listing cache's ListFn wraps, and
+// the no-cache ReadDir path calls it directly.
+func s3ListRaw(ctx context.Context, client s3Client, bucket, prefix, delimiter string, limit int) ([]listingcache.Entry, error) {
+	var delimPtr *string
+	if delimiter != "" {
+		delimPtr = &delimiter
+	}
 	var ct *string
-	var dirs, files []childEntry
+	var out []listingcache.Entry
 	for {
 		start := time.Now()
 		res, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
 			Bucket:            &bucket,
 			Prefix:            &prefix,
 			ContinuationToken: ct,
-			Delimiter:         &separator,
+			Delimiter:         delimPtr,
 		})
 		observeS3("ListObjectsV2", start, err)
 		if err != nil {
@@ -38,73 +44,21 @@ func listChildren(ctx context.Context, client s3Client, bucket, separator, prefi
 		}
 
 		for _, d := range res.CommonPrefixes {
-			name := strings.TrimSuffix(strings.TrimPrefix(aws.ToString(d.Prefix), prefix), "/")
-			if name == "" {
-				continue
-			}
-			dirs = append(dirs, childEntry{Name: name, Kind: kindDir})
+			out = append(out, listingcache.Entry{Key: aws.ToString(d.Prefix)})
 		}
-
 		for _, f := range res.Contents {
-			full := aws.ToString(f.Key)
-			if full == prefix {
-				// zero-byte directory placeholder; skip
-				continue
-			}
-			name := strings.TrimPrefix(full, prefix)
-			if name == "" {
-				continue
-			}
-			files = append(files, childEntry{
-				Name:  pathpkg.Base(name),
-				Kind:  kindFile,
+			out = append(out, listingcache.Entry{
+				Key:   aws.ToString(f.Key),
 				Size:  aws.ToInt64(f.Size),
 				Mtime: aws.ToTime(f.LastModified).UnixNano(),
 			})
 		}
 
-		if !aws.ToBool(res.IsTruncated) {
-			break
-		}
-		ct = res.NextContinuationToken
-	}
-
-	return append(dirs, files...), nil
-}
-
-// listSubtree lists every object under root with a single delimiter-less
-// (recursive) paginated ListObjectsV2, returning each object's full key plus
-// size/mtime. It stops once more than maxKeys objects have accumulated and
-// reports truncated=true; the caller then abandons the subtree and falls back to
-// delimited per-folder listing, so an unbounded namespace can't blow up memory.
-func listSubtree(ctx context.Context, client s3Client, bucket, root string, maxKeys int) (objs []subtreeObject, truncated bool, err error) {
-	var ct *string
-	for {
-		start := time.Now()
-		res, lerr := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
-			Bucket:            &bucket,
-			Prefix:            &root,
-			ContinuationToken: ct,
-			// No Delimiter: a recursive listing of the whole subtree.
-		})
-		observeS3("ListObjectsV2", start, lerr)
-		if lerr != nil {
-			return nil, false, lerr
-		}
-
-		for _, o := range res.Contents {
-			objs = append(objs, subtreeObject{
-				Key:   aws.ToString(o.Key),
-				Size:  aws.ToInt64(o.Size),
-				Mtime: aws.ToTime(o.LastModified).UnixNano(),
-			})
-		}
-
-		if maxKeys > 0 && len(objs) > maxKeys {
-			return objs, true, nil
+		if limit > 0 && len(out) > limit {
+			return out, nil // oversized; the cache detects truncation via len > limit
 		}
 		if !aws.ToBool(res.IsTruncated) {
-			return objs, false, nil
+			return out, nil
 		}
 		ct = res.NextContinuationToken
 	}
@@ -122,20 +76,24 @@ func (fs3 *S3FS) ReadDir(dir string) ([]fs.DirEntry, error) {
 
 	ctx := context.TODO()
 
-	var entries []childEntry
+	var children []listingcache.Child
 	var err error
 	if fs3.cache != nil {
-		entries, err = fs3.cache.list(ctx, prefix)
+		children, err = fs3.cache.List(ctx, prefix)
 	} else {
-		entries, err = listChildren(ctx, fs3.client, fs3.bucket, fs3.separator, prefix)
+		var raw []listingcache.Entry
+		raw, err = s3ListRaw(ctx, fs3.client, fs3.bucket, prefix, fs3.separator, 0)
+		if err == nil {
+			children = listingcache.Synthesize(raw, prefix)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	out := make([]fs.DirEntry, 0, len(entries))
-	for _, e := range entries {
-		if e.Kind == kindDir {
+	out := make([]fs.DirEntry, 0, len(children))
+	for _, e := range children {
+		if e.IsDir {
 			out = append(out, fs.FileInfoToDirEntry(newDirInfo(e.Name)))
 			continue
 		}
@@ -159,7 +117,7 @@ func (fs3 *S3FS) MkdirAll(filename string, perm os.FileMode) error {
 	observeS3("PutObject", start, err)
 	if err == nil && fs3.cache != nil {
 		prefix, _ := splitKey(fs3.key(filename))
-		fs3.cache.invalidate(prefix)
+		fs3.cache.Invalidate(prefix)
 	}
 
 	return err

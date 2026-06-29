@@ -2,7 +2,10 @@
 
 package s3fs
 
-import "github.com/go-git/go-billy/v6"
+import (
+	"github.com/go-git/go-billy/v6"
+	"github.com/tigrisdata/objgit/internal/tempbuf"
+)
 
 // Chroot returns a new filesystem from the same type where the new root is
 // the given path. Files outside of the designated directory tree cannot be
@@ -26,7 +29,7 @@ func (fs3 *S3FS) Chroot(path string) (billy.Filesystem, error) {
 		unixMeta:  fs3.unixMeta,
 		cache:     fs3.cache,
 		packCache: fs3.packCache,
-		temps:     make(map[string]*tempBuffer),
+		temps:     make(map[string]*tempbuf.Buffer),
 	}
 
 	// A chroot is one repository. Register its root as a recursive subtree prefix
@@ -35,7 +38,7 @@ func (fs3 *S3FS) Chroot(path string) (billy.Filesystem, error) {
 	// "<repo>/objects/..." keys (a bucket-root prefix like "refs/" never matches
 	// them), collapsing git's per-object and per-folder listings into one.
 	if fs3.cache != nil && p != "" && p != "." {
-		fs3.cache.registerRoot(p)
+		fs3.cache.RegisterRoot(p)
 	}
 	return nfs, nil
 }

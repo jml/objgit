@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/go-git/go-billy/v6"
+	"github.com/tigrisdata/objgit/internal/tempbuf"
 )
 
 // TempFile creates a uniquely named file under dir whose name begins with
@@ -24,7 +25,7 @@ func (fs3 *S3FS) TempFile(dir, prefix string) (billy.File, error) {
 	}
 
 	name := fs3.Join(dir, prefix+hex.EncodeToString(b[:]))
-	buf := &tempBuffer{}
+	buf := &tempbuf.Buffer{}
 	fs3.registerTemp(name, buf)
 	return &tempWriteFile{buf: buf, name: name}, nil
 }

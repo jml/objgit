@@ -10,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/go-git/go-billy/v6"
+	"github.com/tigrisdata/objgit/internal/tempbuf"
 )
 
 const (
@@ -60,7 +61,7 @@ type S3FS struct {
 	// subsequent Open of the same path returns a reader over the same bytes
 	// the writer is still appending to. See tempfs.go.
 	tempMu sync.Mutex
-	temps  map[string]*tempBuffer
+	temps  map[string]*tempbuf.Buffer
 }
 
 // Option configures an S3FS at construction time.
@@ -107,7 +108,7 @@ func NewS3FS(client s3Client, bucket string, opts ...Option) (billy.Filesystem, 
 		bucket:    bucket,
 		root:      "",
 		separator: DefaultSeparator,
-		temps:     make(map[string]*tempBuffer),
+		temps:     make(map[string]*tempbuf.Buffer),
 	}
 	for _, opt := range opts {
 		opt(fs3)

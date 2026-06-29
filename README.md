@@ -11,6 +11,7 @@ Price: Free as in mattress. If you use this, it's your problem.
 ## Notable features
 
 - ssh, http, and git protocol support.
+- pluggable object-storage backends: **Tigris** (S3-compatible) and **Google Cloud Storage** (`-storage-backend`).
 - [post-receive hooks](./docs/usage/hooks.md) powered by userspace sandboxed shells and [Kefka](https://xeiaso.net/blog/2026/dancing-mad-sandboxing/).
 - basic prometheus metrics.
 - no authentication whatsoever, if this ends up being actually useful then authentication will be implemented.
@@ -31,6 +32,31 @@ Price: Free as in mattress. If you use this, it's your problem.
 - Deployment to Kubernetes.
 - HTTPS support with TLS termination.
 
+## Storage backends
+
+objgit stores every repository as objects in a bucket, selected with
+`-storage-backend` (env `STORAGE_BACKEND`, default `tigris`):
+
+| Backend | `-storage-backend` | Credentials | Notes |
+|---|---|---|---|
+| Tigris (S3-compatible) | `tigris` | AWS SDK chain (`AWS_PROFILE`, etc.) | Renames use Tigris' [RenameObject](https://www.tigrisdata.com/docs/objects/object-rename/) extension. |
+| Google Cloud Storage | `gcs` | Application Default Credentials | Renames use object `Move`, falling back to copy+delete on backends that don't support it. |
+
+Both backends implement the same `billy.Filesystem` seam and share the listing
+cache, pack cache, and read-while-write temp buffer, so the `-s3-cache-*` and
+`-pack-cache-*` flags apply to whichever backend is selected.
+
+### Google Cloud Storage credentials
+
+The GCS backend authenticates with [Application Default
+Credentials](https://cloud.google.com/docs/authentication/application-default-credentials):
+
+- **Locally:** `gcloud auth application-default login`, or point
+  `GOOGLE_APPLICATION_CREDENTIALS` at a service-account key file.
+- **On Cloud Run / GCE / GKE:** the attached service account is used
+  automatically — no key file needed. Grant it `roles/storage.objectAdmin` on the
+  bucket. Run with `-storage-backend gcs -bucket <your-bucket>`.
+
 ## Setup instructions
 
 objgit depends on the following things:
@@ -38,7 +64,9 @@ objgit depends on the following things:
 - A system capable of running the Go runtime.
 - TLS certificate authorities on the disk.
 - A functional IPv4/IPv6 network stack.
-- A Tigris account, bucket, and access keypair (part of the core flow of this tool relies on Tigris' [RenameObject](https://www.tigrisdata.com/docs/objects/object-rename/) call which is not part of the standard S3 API).
+- A bucket on one of the supported [storage backends](#storage-backends), plus
+  the matching credentials (a Tigris account + access keypair, or GCS
+  Application Default Credentials).
 
 ### Prepare your `.env` file
 
@@ -51,8 +79,17 @@ objgit takes its configuration via flags, environment variables, and `.env` file
 Here is a sample `.env` file:
 
 ```sh
-# Use the AWS credential chain to load Tigris credentials
+# Object-storage backend: "tigris" (S3-compatible) or "gcs" (Google Cloud Storage)
+STORAGE_BACKEND=tigris
+
+# Tigris backend: use the AWS credential chain to load credentials
 AWS_PROFILE=tigris
+
+# GCS backend: Application Default Credentials are used automatically on
+# Cloud Run/GCE/GKE; locally, run `gcloud auth application-default login` or set
+# GOOGLE_APPLICATION_CREDENTIALS to a service-account key file.
+# STORAGE_BACKEND=gcs
+# GOOGLE_APPLICATION_CREDENTIALS=/path/to/key.json
 
 # If true, allow the execution of post-receive hooks
 ALLOW_HOOKS=true
@@ -62,8 +99,7 @@ HOOK_TIMEOUT=60s
 # If true, allow anonymous pushes
 ALLOW_PUSH=true
 
-# The Tigris bucket that all repos are stored in,
-# as well as the SSH host key
+# The bucket that all repos are stored in, as well as the SSH host key
 BUCKET=xe-git-repos
 
 # Per-protocol bindhosts
@@ -116,3 +152,20 @@ To ssh://localhost:2222/xeiaso.net/objgit.git
 ### Deployment to production
 
 TODO(Xe): re-evaluate performance-based life choices and write.
+
+#### Cloud Run (GCS backend)
+
+The GCS backend needs no key file on Cloud Run: deploy with a service account
+that has `roles/storage.objectAdmin` on the bucket and the metadata-server
+Application Default Credentials are picked up automatically.
+
+```sh
+gcloud run deploy objgitd \
+  --image <your-image> \
+  --service-account objgitd@<project>.iam.gserviceaccount.com \
+  --set-env-vars STORAGE_BACKEND=gcs,BUCKET=<your-bucket>,ALLOW_PUSH=true \
+  --port 8080
+```
+
+Cloud Run terminates only HTTP, so use the smart-HTTP transport (`-http-bind`,
+the default) there; git:// and SSH need a raw TCP ingress elsewhere.

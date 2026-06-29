@@ -262,7 +262,7 @@ func TestListingCacheWindowExpiry(t *testing.T) {
 	stub := newStub("objects/ab/file1")
 	cache := newTestCache(stub, time.Minute)
 	now := time.Unix(1_000_000, 0)
-	cache.clock = func() time.Time { return now }
+	cache.SetClock(func() time.Time { return now })
 	fsys := newCachedFS(t, stub, cache)
 
 	if _, err := fsys.Stat("objects/ab/nope"); !errors.Is(err, fs.ErrNotExist) {
@@ -288,31 +288,8 @@ func TestListingCacheWindowExpiry(t *testing.T) {
 	}
 }
 
-func TestListingCacheWarmer(t *testing.T) {
-	stub := newStub("objects/ab/file1")
-	cache := newTestCache(stub, time.Hour)
-	cache.cfg.RefreshInterval = time.Millisecond // enable warming
-	cache.cfg.IdleTTL = time.Minute
-	now := time.Unix(1_000_000, 0)
-	cache.clock = func() time.Time { return now }
-
-	// Touch a prefix, then warm: the warmer fills it (one list).
-	cache.touch("objects/ab/")
-	cache.warmOnce(context.Background())
-	if stub.lists.Load() != 1 {
-		t.Fatalf("warmer lists = %d, want 1", stub.lists.Load())
-	}
-
-	// After the idle window the warmer evicts the prefix from its working set.
-	now = now.Add(2 * time.Minute)
-	cache.warmOnce(context.Background())
-	cache.mu.Lock()
-	n := len(cache.seen)
-	cache.mu.Unlock()
-	if n != 0 {
-		t.Fatalf("idle prefix not evicted: seen = %d", n)
-	}
-}
+// The warmer is exercised directly in internal/listingcache, where its internal
+// state (touch/warmOnce/seen) is reachable.
 
 func TestListingCacheHeadSeed(t *testing.T) {
 	stub := newStub("objects/ab/f1", "objects/ab/f2")

@@ -16,16 +16,21 @@ import (
 	"syscall"
 	"time"
 
+	gcs "cloud.google.com/go/storage"
 	"github.com/facebookgo/flagenv"
 	"github.com/gliderlabs/ssh"
+	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-git/v6/plumbing/transport"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/tigrisdata/objgit"
 	"github.com/tigrisdata/objgit/internal"
 	"github.com/tigrisdata/objgit/internal/auth"
+	"github.com/tigrisdata/objgit/internal/gcsbilly"
+	"github.com/tigrisdata/objgit/internal/listingcache"
 	"github.com/tigrisdata/objgit/internal/metrics"
+	"github.com/tigrisdata/objgit/internal/packcache"
 	"github.com/tigrisdata/objgit/internal/s3fs"
-	"github.com/tigrisdata/storage-go"
+	storage "github.com/tigrisdata/storage-go"
 	"golang.org/x/sync/errgroup"
 
 	_ "github.com/joho/godotenv/autoload"
@@ -36,9 +41,12 @@ var (
 	httpBind    = flag.String("http-bind", ":8080", "TCP address to listen on for the git smart-HTTP protocol; empty disables it")
 	sshBind     = flag.String("ssh-bind", "", "TCP address to listen on for the git-over-SSH protocol; empty disables it")
 	metricsBind = flag.String("metrics-bind", ":9090", "TCP address to serve the Prometheus /metrics endpoint; empty disables it")
-	bucket      = flag.String("bucket", "", "Tigris bucket that holds the git repositories")
-	allowPush   = flag.Bool("allow-push", false, "allow unauthenticated git-receive-pack (push) requests")
-	slogLevel   = flag.String("slog-level", "INFO", "log level (DEBUG, INFO, WARN, ERROR)")
+	bucket      = flag.String("bucket", "", "object-storage bucket that holds the git repositories")
+
+	storageBackend = flag.String("storage-backend", "tigris", "object-storage backend: \"tigris\" (S3-compatible) or \"gcs\" (Google Cloud Storage)")
+
+	allowPush = flag.Bool("allow-push", false, "allow unauthenticated git-receive-pack (push) requests")
+	slogLevel = flag.String("slog-level", "INFO", "log level (DEBUG, INFO, WARN, ERROR)")
 
 	allowHooks  = flag.Bool("allow-hooks", false, "run .objgit/hooks/receive-pack in a sandbox after a successful push")
 	hookTimeout = flag.Duration("hook-timeout", 60*time.Second, "wall-clock limit for a single hook run")
@@ -78,60 +86,16 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	// Route s3fs S3 round-trips into Prometheus before any filesystem use.
-	s3fs.SetMetricsObserver(metrics.ObserveS3)
-
-	rawClient, err := storage.New(ctx)
+	// buildFilesystem dispatches on -storage-backend and wires the shared listing
+	// and pack caches plus the Prometheus observer into whichever backend is
+	// selected. cache is non-nil only when the listing cache is enabled; cleanup
+	// releases the pack cache's temp dir and any backend client.
+	fsys, cache, cleanup, err := buildFilesystem(ctx)
 	if err != nil {
-		slog.Error("can't create Tigris storage client", "err", err)
+		slog.Error("can't initialise storage backend", "storage_backend", *storageBackend, "err", err)
 		os.Exit(1)
 	}
-	// Harden the client's HTTP path so stale keep-alive connections to Tigris
-	// fail fast and retry on a fresh connection instead of hanging the request
-	// forever (see internal/s3fs/resilient.go).
-	client := s3fs.Harden(rawClient)
-
-	var cache *s3fs.ListingCache
-	var fsOpts []s3fs.Option
-	if *s3CacheTTL > 0 {
-		// Non-nil (even empty) so an empty flag explicitly disables subtree
-		// caching rather than falling back to the {"refs/"} default.
-		recursive := []string{}
-		if *s3CacheRecursive != "" {
-			recursive = strings.Split(*s3CacheRecursive, ",")
-		}
-		cache = s3fs.NewListingCache(s3fs.CacheConfig{
-			TTL:               *s3CacheTTL,
-			RefreshInterval:   *s3CacheRefresh,
-			IdleTTL:           *s3CacheIdle,
-			RecursivePrefixes: recursive,
-			MaxSubtreeKeys:    *s3CacheMaxSubtree,
-		}, client, *bucket, "/")
-		fsOpts = append(fsOpts, s3fs.WithListingCache(cache))
-		metrics.RegisterListingCache(func() metrics.ListingCacheStats {
-			s := cache.Stats()
-			return metrics.ListingCacheStats{
-				Hits: s.Hits, Misses: s.Misses,
-				ListingItems: s.ListingItems, SubtreeItems: s.SubtreeItems, HeadItems: s.HeadItems,
-			}
-		})
-	}
-
-	if *packCacheBytes != 0 {
-		packCache, err := s3fs.NewPackCache(*packCacheDir, *packCacheBytes)
-		if err != nil {
-			slog.Error("can't create pack cache", "err", err)
-			os.Exit(1)
-		}
-		defer packCache.Cleanup()
-		fsOpts = append(fsOpts, s3fs.WithPackCache(packCache))
-	}
-
-	fsys, err := s3fs.NewS3FS(client, *bucket, fsOpts...)
-	if err != nil {
-		slog.Error("can't create s3fs", "bucket", *bucket, "err", err)
-		os.Exit(1)
-	}
+	defer cleanup()
 
 	d := &daemon{
 		fs:          fsys,
@@ -147,6 +111,7 @@ func main() {
 		"http_bind", *httpBind,
 		"ssh_bind", *sshBind,
 		"metrics_bind", *metricsBind,
+		"storage_backend", *storageBackend,
 		"bucket", *bucket,
 		"allow_push", *allowPush,
 		"allow_hooks", *allowHooks,
@@ -249,4 +214,118 @@ func main() {
 		slog.Error("server stopped", "err", err)
 		os.Exit(1)
 	}
+}
+
+// buildFilesystem constructs the billy.Filesystem for the selected storage
+// backend, wiring the shared listing and pack caches and the Prometheus observer
+// into it. The -s3-cache-* and -pack-cache-* flags apply to whichever backend is
+// selected. It returns the filesystem, the listing cache (nil when disabled, for
+// the warmer and metrics), and a cleanup func the caller must defer.
+func buildFilesystem(ctx context.Context) (billy.Filesystem, *listingcache.Cache, func(), error) {
+	cacheEnabled := *s3CacheTTL > 0
+	var cfg listingcache.Config
+	if cacheEnabled {
+		// Non-nil (even empty) so an empty flag explicitly disables subtree
+		// caching rather than falling back to the {"refs/"} default.
+		recursive := []string{}
+		if *s3CacheRecursive != "" {
+			recursive = strings.Split(*s3CacheRecursive, ",")
+		}
+		cfg = listingcache.Config{
+			TTL:               *s3CacheTTL,
+			RefreshInterval:   *s3CacheRefresh,
+			IdleTTL:           *s3CacheIdle,
+			RecursivePrefixes: recursive,
+			MaxSubtreeKeys:    *s3CacheMaxSubtree,
+		}
+	}
+
+	cleanup := func() {}
+
+	var packCache *packcache.PackCache
+	if *packCacheBytes != 0 {
+		pc, err := packcache.NewPackCache(*packCacheDir, *packCacheBytes)
+		if err != nil {
+			return nil, nil, cleanup, fmt.Errorf("create pack cache: %w", err)
+		}
+		packCache = pc
+		cleanup = func() { pc.Cleanup() }
+	}
+
+	var cache *listingcache.Cache
+
+	switch *storageBackend {
+	case "tigris":
+		// Route s3fs round-trips into Prometheus before any filesystem use.
+		s3fs.SetMetricsObserver(metrics.ObserveS3)
+
+		raw, err := storage.New(ctx)
+		if err != nil {
+			return nil, nil, cleanup, fmt.Errorf("create Tigris storage client: %w", err)
+		}
+		// Harden the client's HTTP path so stale keep-alive connections to Tigris
+		// fail fast and retry on a fresh connection instead of hanging the request
+		// forever (see internal/s3fs/resilient.go).
+		client := s3fs.Harden(raw)
+
+		var opts []s3fs.Option
+		if cacheEnabled {
+			cache = s3fs.NewListingCache(cfg, client, *bucket, "/")
+			opts = append(opts, s3fs.WithListingCache(cache))
+		}
+		if packCache != nil {
+			opts = append(opts, s3fs.WithPackCache(packCache))
+		}
+		fsys, err := s3fs.NewS3FS(client, *bucket, opts...)
+		if err != nil {
+			return nil, nil, cleanup, fmt.Errorf("create s3fs: %w", err)
+		}
+		registerCacheMetrics(cache)
+		return fsys, cache, cleanup, nil
+
+	case "gcs":
+		// The GCS billy backend reports the same (op, dur, err) shape, so it feeds
+		// the same Prometheus observer.
+		gcsbilly.SetMetricsObserver(metrics.ObserveS3)
+
+		client, err := gcs.NewClient(ctx)
+		if err != nil {
+			return nil, nil, cleanup, fmt.Errorf("create GCS storage client: %w", err)
+		}
+		prev := cleanup
+		cleanup = func() { client.Close(); prev() }
+
+		var opts []gcsbilly.Option
+		if cacheEnabled {
+			cache = gcsbilly.NewListingCache(cfg, client, *bucket, "/")
+			opts = append(opts, gcsbilly.WithListingCache(cache))
+		}
+		if packCache != nil {
+			opts = append(opts, gcsbilly.WithPackCache(packCache))
+		}
+		fsys, err := gcsbilly.NewWithClient(client, *bucket, opts...)
+		if err != nil {
+			return nil, nil, cleanup, fmt.Errorf("create gcsbilly: %w", err)
+		}
+		registerCacheMetrics(cache)
+		return fsys, cache, cleanup, nil
+
+	default:
+		return nil, nil, cleanup, fmt.Errorf("unknown -storage-backend %q (want \"tigris\" or \"gcs\")", *storageBackend)
+	}
+}
+
+// registerCacheMetrics exports the listing cache's hit/miss counters to
+// Prometheus. It is a no-op when the cache is disabled.
+func registerCacheMetrics(cache *listingcache.Cache) {
+	if cache == nil {
+		return
+	}
+	metrics.RegisterListingCache(func() metrics.ListingCacheStats {
+		s := cache.Stats()
+		return metrics.ListingCacheStats{
+			Hits: s.Hits, Misses: s.Misses,
+			ListingItems: s.ListingItems, SubtreeItems: s.SubtreeItems, HeadItems: s.HeadItems,
+		}
+	})
 }

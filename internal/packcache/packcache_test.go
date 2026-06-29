@@ -1,4 +1,4 @@
-package s3fs
+package packcache
 
 import (
 	"bytes"
@@ -11,44 +11,36 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/go-git/go-billy/v6"
 )
 
-// packStub serves fixed object bytes and counts GetObject calls per key, so a
-// test can assert the cache downloads each object exactly once. The embedded nil
-// s3Client is never used: PackCache only calls GetObject.
-type packStub struct {
-	s3Client
+// fetchStub serves fixed object bytes and counts fetches per key, so a test can
+// assert the cache downloads each object exactly once.
+type fetchStub struct {
 	mu   sync.Mutex
 	objs map[string][]byte
 	gets map[string]int
 }
 
-func newPackStub(objs map[string][]byte) *packStub {
-	return &packStub{objs: objs, gets: map[string]int{}}
+func newFetchStub(objs map[string][]byte) *fetchStub {
+	return &fetchStub{objs: objs, gets: map[string]int{}}
 }
 
-func (s *packStub) getCount(key string) int {
+func (s *fetchStub) getCount(key string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.gets[key]
 }
 
-func (s *packStub) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+func (s *fetchStub) fetch(_ context.Context, key string) (io.ReadCloser, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := aws.ToString(in.Key)
 	b, ok := s.objs[key]
 	if !ok {
-		return nil, notFound()
+		return nil, 0, &os.PathError{Op: "open", Path: key, Err: fs.ErrNotExist}
 	}
 	s.gets[key]++
-	return &s3.GetObjectOutput{
-		Body:          io.NopCloser(bytes.NewReader(b)),
-		ContentLength: aws.Int64(int64(len(b))),
-	}, nil
+	return io.NopCloser(bytes.NewReader(b)), int64(len(b)), nil
 }
 
 // gateReader is an io.ReadCloser whose bytes are released to readers only when
@@ -114,44 +106,39 @@ func (g *gateReader) Close() error {
 	return nil
 }
 
-// gateStub serves a gateReader body per key so streaming behaviour can be
+// gateFetchStub serves a gateReader body per key so streaming behaviour can be
 // driven deterministically.
-type gateStub struct {
-	s3Client
+type gateFetchStub struct {
 	mu    sync.Mutex
 	gates map[string]*gateReader
 	gets  map[string]int
 }
 
-func newGateStub() *gateStub {
-	return &gateStub{gates: map[string]*gateReader{}, gets: map[string]int{}}
+func newGateFetchStub() *gateFetchStub {
+	return &gateFetchStub{gates: map[string]*gateReader{}, gets: map[string]int{}}
 }
 
-func (s *gateStub) put(key string, g *gateReader) {
+func (s *gateFetchStub) put(key string, g *gateReader) {
 	s.mu.Lock()
 	s.gates[key] = g
 	s.mu.Unlock()
 }
 
-func (s *gateStub) getCount(key string) int {
+func (s *gateFetchStub) getCount(key string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.gets[key]
 }
 
-func (s *gateStub) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+func (s *gateFetchStub) fetch(_ context.Context, key string) (io.ReadCloser, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := aws.ToString(in.Key)
 	g, ok := s.gates[key]
 	if !ok {
-		return nil, notFound()
+		return nil, 0, &os.PathError{Op: "open", Path: key, Err: fs.ErrNotExist}
 	}
 	s.gets[key]++
-	return &s3.GetObjectOutput{
-		Body:          g,
-		ContentLength: aws.Int64(int64(len(g.data))),
-	}, nil
+	return g, int64(len(g.data)), nil
 }
 
 // newTestPackCache builds a PackCache under t.TempDir with the given budget and
@@ -228,10 +215,10 @@ func TestPackCacheReads(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stub := newPackStub(map[string][]byte{key: want})
+			stub := newFetchStub(map[string][]byte{key: want})
 			pc := newTestPackCache(t, 0)
 
-			f, err := pc.open(ctx, stub, "bucket", key, name)
+			f, err := pc.Open(ctx, stub.fetch, key, name)
 			if err != nil {
 				t.Fatalf("open: %v", err)
 			}
@@ -249,18 +236,18 @@ func TestPackCacheReads(t *testing.T) {
 }
 
 // TestPackCacheDownloadsOnce confirms repeated opens of the same key hit the
-// cache: exactly one GetObject regardless of how many readers open it. This is
-// the whole point — replacing thousands of S3 round-trips with one.
+// cache: exactly one fetch regardless of how many readers open it. This is the
+// whole point — replacing thousands of object-store round-trips with one.
 func TestPackCacheDownloadsOnce(t *testing.T) {
 	ctx := context.Background()
 	const key = "r.git/objects/pack/pack-x.pack"
 	data := bytes.Repeat([]byte{0xAB}, 1024)
-	stub := newPackStub(map[string][]byte{key: data})
+	stub := newFetchStub(map[string][]byte{key: data})
 	pc := newTestPackCache(t, 0)
 
 	const opens = 25
 	for i := range opens {
-		f, err := pc.open(ctx, stub, "bucket", key, "name")
+		f, err := pc.Open(ctx, stub.fetch, key, "name")
 		if err != nil {
 			t.Fatalf("open %d: %v", i, err)
 		}
@@ -270,7 +257,7 @@ func TestPackCacheDownloadsOnce(t *testing.T) {
 		f.Close()
 	}
 	if n := stub.getCount(key); n != 1 {
-		t.Errorf("GetObject called %d times across %d opens, want 1", n, opens)
+		t.Errorf("fetch called %d times across %d opens, want 1", n, opens)
 	}
 }
 
@@ -280,15 +267,15 @@ func TestPackCacheIndependentCursors(t *testing.T) {
 	ctx := context.Background()
 	const key = "r.git/objects/pack/pack-y.idx"
 	data := []byte("0123456789abcdef")
-	stub := newPackStub(map[string][]byte{key: data})
+	stub := newFetchStub(map[string][]byte{key: data})
 	pc := newTestPackCache(t, 0)
 
-	a, err := pc.open(ctx, stub, "bucket", key, "a")
+	a, err := pc.Open(ctx, stub.fetch, key, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	b, err := pc.open(ctx, stub, "bucket", key, "b")
+	b, err := pc.Open(ctx, stub.fetch, key, "b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,10 +304,10 @@ func TestPackCacheIndependentCursors(t *testing.T) {
 func TestPackCacheClosedReadFails(t *testing.T) {
 	ctx := context.Background()
 	const key = "r.git/objects/pack/pack-z.pack"
-	stub := newPackStub(map[string][]byte{key: []byte("data")})
+	stub := newFetchStub(map[string][]byte{key: []byte("data")})
 	pc := newTestPackCache(t, 0)
 
-	f, err := pc.open(ctx, stub, "bucket", key, "n")
+	f, err := pc.Open(ctx, stub.fetch, key, "n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -333,10 +320,10 @@ func TestPackCacheClosedReadFails(t *testing.T) {
 }
 
 func TestPackCacheMissingObject(t *testing.T) {
-	stub := newPackStub(map[string][]byte{})
+	stub := newFetchStub(map[string][]byte{})
 	pc := newTestPackCache(t, 0)
 
-	_, err := pc.open(context.Background(), stub, "bucket", "r.git/objects/pack/absent.pack", "n")
+	_, err := pc.Open(context.Background(), stub.fetch, "r.git/objects/pack/absent.pack", "n")
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("open absent: err = %v, want fs.ErrNotExist", err)
 	}
@@ -351,12 +338,12 @@ func TestPackCacheEviction(t *testing.T) {
 	const keyB = "r.git/objects/pack/B.pack"
 	dataA := bytes.Repeat([]byte("A"), 1000)
 	dataB := bytes.Repeat([]byte("B"), 1000)
-	stub := newPackStub(map[string][]byte{keyA: dataA, keyB: dataB})
+	stub := newFetchStub(map[string][]byte{keyA: dataA, keyB: dataB})
 
 	// Budget holds only one object; opening B evicts A.
 	pc := newTestPackCache(t, 1500)
 
-	fa, err := pc.open(ctx, stub, "bucket", keyA, "a")
+	fa, err := pc.Open(ctx, stub.fetch, keyA, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +355,7 @@ func TestPackCacheEviction(t *testing.T) {
 	}
 
 	// Open B: total (2000) exceeds 1500, so A is evicted from the cache.
-	fb, err := pc.open(ctx, stub, "bucket", keyB, "b")
+	fb, err := pc.Open(ctx, stub.fetch, keyB, "b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +370,7 @@ func TestPackCacheEviction(t *testing.T) {
 	}
 
 	// Re-opening A must re-download (its cache entry was dropped).
-	fa2, err := pc.open(ctx, stub, "bucket", keyA, "a2")
+	fa2, err := pc.Open(ctx, stub.fetch, keyA, "a2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +379,7 @@ func TestPackCacheEviction(t *testing.T) {
 	}
 	fa2.Close()
 	if n := stub.getCount(keyA); n != 2 {
-		t.Errorf("A GetObject count = %d, want 2 (re-downloaded after eviction)", n)
+		t.Errorf("A fetch count = %d, want 2 (re-downloaded after eviction)", n)
 	}
 }
 
@@ -403,11 +390,11 @@ func TestPackCacheServeWhileDownloading(t *testing.T) {
 	const key = "r.git/objects/pack/stream.pack"
 	data := bytes.Repeat([]byte("STREAMDATA"), 1000) // 10 KiB
 	g := newGateReader(data)
-	stub := newGateStub()
+	stub := newGateFetchStub()
 	stub.put(key, g)
 	pc := newTestPackCache(t, 0)
 
-	f, err := pc.open(ctx, stub, "bucket", key, "n")
+	f, err := pc.Open(ctx, stub.fetch, key, "n")
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -440,11 +427,11 @@ func TestPackCacheReadAheadBlocks(t *testing.T) {
 	const key = "r.git/objects/pack/ahead.pack"
 	data := bytes.Repeat([]byte("0123456789"), 1000) // 10 KiB
 	g := newGateReader(data)
-	stub := newGateStub()
+	stub := newGateFetchStub()
 	stub.put(key, g)
 	pc := newTestPackCache(t, 0)
 
-	f, err := pc.open(ctx, stub, "bucket", key, "n")
+	f, err := pc.Open(ctx, stub.fetch, key, "n")
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -485,10 +472,10 @@ func TestPackCacheBelowWindowReadsDisk(t *testing.T) {
 	for i := range data { // make bytes position-dependent to catch offset bugs
 		data[i] = byte(i % 251)
 	}
-	stub := newPackStub(map[string][]byte{key: data})
+	stub := newFetchStub(map[string][]byte{key: data})
 	pc := newTestPackCache(t, 0)
 
-	f, err := pc.open(ctx, stub, "bucket", key, "n")
+	f, err := pc.Open(ctx, stub.fetch, key, "n")
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -526,11 +513,11 @@ func TestPackCacheStreamError(t *testing.T) {
 	boom := errors.New("boom")
 	g.errAt = 1024
 	g.failErr = boom
-	stub := newGateStub()
+	stub := newGateFetchStub()
 	stub.put(key, g)
 	pc := newTestPackCache(t, 0)
 
-	f, err := pc.open(ctx, stub, "bucket", key, "n")
+	f, err := pc.Open(ctx, stub.fetch, key, "n")
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -559,7 +546,7 @@ func TestPackCacheStreamError(t *testing.T) {
 	g2 := newGateReader(data)
 	g2.releaseAll()
 	stub.put(key, g2)
-	f2, err := pc.open(ctx, stub, "bucket", key, "n2")
+	f2, err := pc.Open(ctx, stub.fetch, key, "n2")
 	if err != nil {
 		t.Fatalf("reopen after error: %v", err)
 	}
@@ -568,26 +555,26 @@ func TestPackCacheStreamError(t *testing.T) {
 	}
 	f2.Close()
 	if n := stub.getCount(key); n != 2 {
-		t.Errorf("GetObject count = %d, want 2 (re-fetched after stream error)", n)
+		t.Errorf("fetch count = %d, want 2 (re-fetched after stream error)", n)
 	}
 }
 
 // TestPackCacheConcurrentStreamingReaders confirms many readers opened while a
 // pack is still downloading all observe the full, correct bytes, with a single
-// GetObject.
+// fetch.
 func TestPackCacheConcurrentStreamingReaders(t *testing.T) {
 	ctx := context.Background()
 	const key = "r.git/objects/pack/concurrent.pack"
 	data := bytes.Repeat([]byte("CONCURRENT"), 2000) // 20 KiB
 	g := newGateReader(data)
-	stub := newGateStub()
+	stub := newGateFetchStub()
 	stub.put(key, g)
 	pc := newTestPackCache(t, 0)
 
 	const readers = 16
 	files := make([]billy.File, readers)
 	for i := range files {
-		f, err := pc.open(ctx, stub, "bucket", key, "n")
+		f, err := pc.Open(ctx, stub.fetch, key, "n")
 		if err != nil {
 			t.Fatalf("open %d: %v", i, err)
 		}
@@ -628,7 +615,7 @@ func TestPackCacheConcurrentStreamingReaders(t *testing.T) {
 		files[i].Close()
 	}
 	if n := stub.getCount(key); n != 1 {
-		t.Errorf("GetObject count = %d, want 1", n)
+		t.Errorf("fetch count = %d, want 1", n)
 	}
 }
 
@@ -639,11 +626,11 @@ func TestPackCacheClosedDuringStreaming(t *testing.T) {
 	const key = "r.git/objects/pack/closing.pack"
 	data := bytes.Repeat([]byte("X"), 8192)
 	g := newGateReader(data)
-	stub := newGateStub()
+	stub := newGateFetchStub()
 	stub.put(key, g)
 	pc := newTestPackCache(t, 0)
 
-	f, err := pc.open(ctx, stub, "bucket", key, "n")
+	f, err := pc.Open(ctx, stub.fetch, key, "n")
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
@@ -657,7 +644,7 @@ func TestPackCacheClosedDuringStreaming(t *testing.T) {
 	g.releaseAll()
 }
 
-func TestIsPackCacheable(t *testing.T) {
+func TestIsCacheable(t *testing.T) {
 	tests := map[string]bool{
 		"r.git/objects/pack/pack-1.pack": true,
 		"r.git/objects/pack/pack-1.idx":  true,
@@ -667,8 +654,8 @@ func TestIsPackCacheable(t *testing.T) {
 		"r.git/config":                   false,
 	}
 	for key, want := range tests {
-		if got := isPackCacheable(key); got != want {
-			t.Errorf("isPackCacheable(%q) = %v, want %v", key, got, want)
+		if got := IsCacheable(key); got != want {
+			t.Errorf("IsCacheable(%q) = %v, want %v", key, got, want)
 		}
 	}
 }

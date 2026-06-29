@@ -1,6 +1,6 @@
 # Repository guidelines
 
-`objgitd` is a single-binary Git server that stores repositories as objects in a Tigris bucket instead of on a local filesystem. It speaks three transports against the same backend:
+`objgitd` is a single-binary Git server that stores repositories as objects in an object-storage bucket instead of on a local filesystem. The bucket is served by one of two pluggable `billy.Filesystem` backends, selected with `-storage-backend` (default `tigris`): **Tigris** (S3-compatible, `internal/s3fs`) or **Google Cloud Storage** (`internal/gcsbilly`). It speaks three transports against the same backend:
 
 - **Smart HTTP** (`-http-bind`, default `:8080`) — primary transport. Carries an HTTP Basic credential into the auth seam.
 - **git://** (`-git-bind`, default `:9418`) — unauthenticated TCP, opt-in.
@@ -24,19 +24,20 @@ go test -run TestSmartHTTP ./cmd/objgitd/...
 # Run locally. Flags can also come from env via flagenv (UPPER_SNAKE of the flag name).
 # A .env file in CWD is auto-loaded by godotenv.
 ./objgitd -bucket $BUCKET -http-bind :8080 -allow-push
-./objgitd -bucket $BUCKET -ssh-bind :2222 -allow-push   # git clone ssh://git@host:2222/repo.git
+./objgitd -bucket $BUCKET -ssh-bind :2222 -allow-push                 # git clone ssh://git@host:2222/repo.git
+./objgitd -storage-backend gcs -bucket $BUCKET -http-bind :8080 -allow-push   # Google Cloud Storage
 ```
 
 SSH tests additionally need `ssh` and `ssh-keygen` on PATH (skipped otherwise);
 run them with `go test -run TestSSH ./cmd/objgitd/...`.
 
-`flagenv` maps `-allow-push` → `ALLOW_PUSH`, `-bucket` → `BUCKET`, etc. Tigris client credentials come from the standard AWS SDK chain (`AWS_PROFILE` etc.).
+`flagenv` maps `-allow-push` → `ALLOW_PUSH`, `-bucket` → `BUCKET`, `-storage-backend` → `STORAGE_BACKEND`, etc. Tigris client credentials come from the standard AWS SDK chain (`AWS_PROFILE` etc.); GCS uses Application Default Credentials (`gcloud auth application-default login`, `GOOGLE_APPLICATION_CREDENTIALS`, or the attached service account on GCP). The `internal/gcsbilly` integration tests run against an in-process `fake-gcs-server` and need no credentials; `TestSmartHTTP_GCSRealBucket` runs against a real bucket only when `OBJGIT_GCS_TEST_BUCKET` is set.
 
 ## Architecture
 
 ### The `daemon` is the shared backend
 
-`cmd/objgitd/main.go` constructs one `*daemon` holding `(fs billy.Filesystem, loader transport.Loader, authz auth.Authorizer)` (plus the hooks fields) and serves it through all three transports concurrently under an `errgroup`. Repository resolution, authorization, and **create-on-first-push** all live on `*daemon` (`loadOrInit` in `git_protocol.go`) so every transport behaves identically.
+`cmd/objgitd/main.go` constructs one `*daemon` holding `(fs billy.Filesystem, loader transport.Loader, authz auth.Authorizer)` (plus the hooks fields) and serves it through all three transports concurrently under an `errgroup`. Repository resolution, authorization, and **create-on-first-push** all live on `*daemon` (`loadOrInit` in `git_protocol.go`) so every transport behaves identically. The `fs` is built by `buildFilesystem` in `main.go`, which dispatches on `-storage-backend` to `s3fs.NewS3FS` (Tigris) or `gcsbilly.NewWithClient` (GCS), wiring the shared listing cache, pack cache, and Prometheus observer into whichever backend is selected — so the daemon and every transport are backend-agnostic.
 
 - `cmd/objgitd/git_protocol.go` — git:// TCP server: `Serve` → `handle` decodes a `packp.GitProtoRequest`, then dispatches to `transport.UploadPack` / `UploadArchive` / `ReceivePack`. Also holds the shared `operationFor(service)` helper (receive-pack → `auth.Write`, else `auth.Read`).
 - `cmd/objgitd/http.go` — `*daemon` implements `http.Handler` directly. Dispatch is by **URL suffix** (`/info/refs`, `/git-upload-pack`, `/git-receive-pack`) because repo paths are variable-depth and `http.ServeMux` wildcards can't capture a prefix before a fixed suffix. Smart-HTTP uses the same go-git server commands with `StatelessRPC: true` (and `AdvertiseRefs: true` for `GET /info/refs`).
@@ -166,13 +167,47 @@ only, never relayed to the pusher. `internal/kefkash` vendors kefka's
 unexported `billysh` handler wiring (its `OpenHandler` is adapted to permit
 writes so `/tmp` redirections work; the filesystem enforces read-only `/src`).
 
+### Shared storage primitives (`internal/tempbuf`, `internal/packcache`, `internal/listingcache`)
+
+Three storage-neutral packages are shared by `s3fs` and `gcsbilly`, so the two
+backends behave identically and neither reimplements the tricky parts:
+
+- **`internal/tempbuf`** — the read-while-write `Buffer` behind `billy.TempFile`
+  (see the `tempfs.go` note below). Each backend keeps its own registry + file
+  handles but the buffer is shared.
+- **`internal/packcache`** — materialises immutable `.pack`/`.idx`/`.rev` objects
+  to local temp files and serves their (random-access, thousands-per-clone) reads
+  from disk. It operates at the `billy.File` level; the one storage-specific op,
+  fetching an object's bytes, is supplied by the caller as a `FetchFn`
+  (`(*S3FS).packFetch`, `(*FS).packFetch`).
+- **`internal/listingcache`** — memoises `ReadDir`/`Stat` results (with TTL +
+  per-prefix generation invalidation, recursive subtree collapse, and a warmer)
+  to cut listing calls on hot prefixes. The two storage-specific leaf ops are
+  supplied as a `ListFn` (full-key entries; `s3ListRaw` / `gcsListRaw`) and a
+  `HeadFn`. The cache returns base-name `Child` entries; `Synthesize` turns a flat
+  key set (delimited listing *or* recursive subtree) into immediate children.
+
 ### `internal/s3fs` — billy.Filesystem on Tigris
 
 Vendored from Austin Poor's s3fs and adapted to **billy v6** and the Tigris `storage-go` client. Treats an S3 bucket as a filesystem so go-git's `filesystem.NewStorage` can store loose objects and packs against it.
 
-The non-obvious piece is `tempfs.go`. go-git's streaming `PackWriter` creates a temp pack file, **immediately reopens the same path for reading**, and reads it back concurrently while writing — to build the index. S3 cannot do that on a single live object, so until the final `Rename` actually uploads, the bytes live in an in-memory `tempBuffer` registered on the `S3FS` by canonical key. `readAt` returns `(0, io.EOF)` past the current end so go-git's `syncedReader` can distinguish "no data yet" from a hard error and retry.
+The non-obvious piece is `tempfs.go`. go-git's streaming `PackWriter` creates a temp pack file, **immediately reopens the same path for reading**, and reads it back concurrently while writing — to build the index. S3 cannot do that on a single live object, so until the final `Rename` actually uploads, the bytes live in an in-memory `tempbuf.Buffer` registered on the `S3FS` by canonical key. `ReadAt` returns `(0, io.EOF)` past the current end so go-git's `syncedReader` can distinguish "no data yet" from a hard error and retry.
 
 All S3 keys go through `S3FS.key` → `cleanPath` + leading-slash strip. Any new S3 op must funnel through there or chroot/path semantics will desync.
+
+`s3fs.NewListingCache` / `s3fs.NewPackCache` re-export the shared caches and build the S3 `ListFn`/`HeadFn`/`FetchFn`; `s3fs.ListingCache`/`CacheConfig` are type aliases for the `listingcache` equivalents.
+
+### `internal/gcsbilly` — billy.Filesystem on Google Cloud Storage
+
+A GCS-native sibling of `s3fs`, talking to `cloud.google.com/go/storage` directly rather than through an S3-compatible shim — no AWS SDK types or smithy error codes in the GCS path. It implements the same `billy.Filesystem` sub-interfaces and reuses the three shared primitives above, so it inherits the read-while-write temp buffer, pack cache, and listing cache without copy-paste. Symlinks and `File.Lock`/`Unlock` are stubs (bare repos have neither).
+
+- **Construction.** `New(ctx, bucket, opts…)` builds a client from Application Default Credentials; `NewWithClient(client, bucket, opts…)` injects one (tests pass a `fake-gcs-server` client; `main.go` shares one client between the FS and the listing cache). `WithListingCache` / `WithPackCache` attach the shared caches.
+- **Reads** (`file.go`) are lazy and mirror `s3fs`: sequential `Read` streams a `NewRangeReader`; `ReadAt` serves a small read-ahead window backed by range reads. A cached listing supplies the file size directly (`info.Size`), so the open path needs no extra `Attrs` round-trip.
+- **`Rename`** uses the atomic `ObjectHandle.Move`, falling back to `CopierFrom`+`Delete` on any error other than `ErrObjectNotExist`. `Move` is wrapped in `recover()` because the `fake-gcs-server` emulator panics on it; the fallback covers that and older buckets. The pack-promotion path (`tmp_pack_… → pack-<sha>.pack`) is a temp-buffer upload, not a `Move`.
+- **`MkdirAll`** writes a zero-byte placeholder whose key ends in the separator, an unambiguous directory marker (GCS has no real directories) so a `Stat`/`ReadDir` of a freshly-made-but-empty directory resolves before any file is written into it.
+- **`Remove`** treats a missing object as already-removed (idempotent), matching S3's delete semantics.
+- All GCS keys funnel through `FS.key` (same contract as `S3FS.key`). Metrics use the same `SetMetricsObserver(func(op, dur, err))` hook s3fs exposes, wired to `metrics.ObserveS3` in `main.go`.
+- Tests (`fs_test.go`, `cache_test.go`) run against an in-process `fake-gcs-server`; the end-to-end clone/push lives in `cmd/objgitd/gcs_test.go`.
 
 ### `internal/slog.go`
 
@@ -188,3 +223,5 @@ Trivial JSON-handler init. The convention across the codebase is `slog` with `"e
 ## Tigris / object storage notes
 
 When working with Tigris buckets, access keys, or IAM, the `tigris-storage` skills are available. Tigris is S3-compatible; the client used here is `github.com/tigrisdata/storage-go` (a thin Tigris-aware wrapper that the s3fs layer talks to directly).
+
+The GCS backend uses `cloud.google.com/go/storage` directly and authenticates with Application Default Credentials (no static keypair). On GCP it picks up the attached service account automatically; grant it `roles/storage.objectAdmin` on the bucket. See the README's [Storage backends](./README.md#storage-backends) section for the credential and Cloud Run details.
